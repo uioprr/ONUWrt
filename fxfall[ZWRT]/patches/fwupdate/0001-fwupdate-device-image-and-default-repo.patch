@@ -1,0 +1,32 @@
+diff -ruN a/package/utils/fwupdate/files/fwupdate.config b/package/utils/fwupdate/files/fwupdate.config
+--- a/package/utils/fwupdate/files/fwupdate.config	2026-12-26 14:42:01.663938139 +0800
++++ b/package/utils/fwupdate/files/fwupdate.config	2026-12-26 14:42:01.668974989 +0800
+@@ -1,6 +1,6 @@
+ config fwupdate 'main'
+ 	option auto_check '1'
+-	option repo 'cnjn/immortalwrt'
++	option repo 'uioprr/ZWRT'
+ 	# Single keyword to match the firmware image name for this device.
+ 	# Leave empty to auto-detect from /tmp/sysinfo/board_name and /tmp/sysinfo/model.
+ 	#option device_match ''
+diff -ruN a/package/utils/fwupdate/files/fwupdate.uc b/package/utils/fwupdate/files/fwupdate.uc
+--- a/package/utils/fwupdate/files/fwupdate.uc	2026-12-26 14:42:01.661467445 +0800
++++ b/package/utils/fwupdate/files/fwupdate.uc	2026-12-26 14:42:01.666611988 +0800
+@@ -31,7 +31,7 @@
+ const CHECK_FILE = STATE_DIR + '/check.json';
+ const DOWNLOAD_FILE = STATE_DIR + '/download.json';
+ const IMAGE = STATE_DIR + '/firmware.bin';
+-const DEFAULT_REPO = 'cnjn/immortalwrt';
++const DEFAULT_REPO = 'uioprr/ZWRT';
+ const MAX_RELEASES = 100;
+ const CHECK_INTERVAL = 86400;
+ const RETRY_INTERVAL = 3600;
+@@ -195,7 +195,7 @@
+ function release_image(rel, dev) {
+ 	for (let a in rel.assets || []) {
+ 		let name = a.name || '';
+-		let m = match(name, /-(r[0-9]+(\+[0-9]+)?-[0-9a-f]+)\.bin$/);
++		let m = match(name, /-(r[0-9]+(\+[0-9]+)?-[0-9a-f]+)-squashfs-sysupgrade\.bin$/);
+ 
+ 		if (!m || !model_matches(name, dev.keys, dev.source != 'manual'))
+ 			continue;

@@ -1,0 +1,474 @@
+name: Build Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'Upstream fxfall/ZWRT ref'
+        required: false
+        default: 'master'
+        type: string
+      release_type:
+        description: 'Release Type'
+        required: true
+        default: 'none'
+        type: choice
+        options:
+          - none
+          - release
+          - prerelease
+      release_notes:
+        description: 'Release Notes'
+        required: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  TARGET: zte
+  SUBTARGET: zx279133
+  # 按编译器内容哈希校验（避免 CI 每次重建工具链时间戳变化导致 ccache 失效）
+  CCACHE_COMPILERCHECK: content
+  CCACHE_SLOPPINESS: file_macro,locale,time_macros
+  # 限制 ccache 容量，避免超出 GitHub 仓库 10 GB 缓存总额
+  CCACHE_MAXSIZE: 4G
+  # ccache 4 默认用 ~/.cache/ccache，而 OpenWrt 的规则把缓存写在 $(TOPDIR)/.ccache
+  CCACHE_DIR: ${{ github.workspace }}/upstream/.ccache
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      date: ${{ steps.version.outputs.date }}
+      overlay_commit: ${{ steps.version.outputs.overlay_commit }}
+      overlay_commit_full: ${{ steps.version.outputs.overlay_commit_full }}
+      version_number: ${{ steps.version.outputs.version_number }}
+    steps:
+      - name: Checkout overlay metadata
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Generate build version
+        id: version
+        run: |
+          build_date=$(TZ=Asia/Shanghai date +'%Y%m%d')
+          overlay_commit_full=$(git rev-parse HEAD)
+          overlay_commit=$(git rev-parse --short=8 HEAD)
+          version_number="${build_date}-${overlay_commit}"
+
+          echo "date=$build_date" >> "$GITHUB_OUTPUT"
+          echo "overlay_commit=$overlay_commit" >> "$GITHUB_OUTPUT"
+          echo "overlay_commit_full=$overlay_commit_full" >> "$GITHUB_OUTPUT"
+          echo "version_number=$version_number" >> "$GITHUB_OUTPUT"
+          echo "Build version: ZWRT overlay $version_number (upstream ref ${{ inputs.upstream_ref || 'master' }})"
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - device: zte_f7005mv3
+            device_model: F7005MV3
+            config: fxfall[ZWRT]/configs/f7005mv3.config
+          - device: star_sg350h
+            device_model: SG350H
+            config: fxfall[ZWRT]/configs/star_sg350h.config
+    steps:
+      - name: Checkout overlay repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Checkout upstream source
+        uses: actions/checkout@v6
+        with:
+          repository: fxfall/ZWRT
+          ref: ${{ inputs.upstream_ref || 'master' }}
+          path: upstream
+          fetch-depth: 0
+
+      - name: Apply overlay
+        run: |
+          overlay_dir='fxfall[ZWRT]'
+          echo "upstream/" >> .git/info/exclude
+          mkdir -p upstream/configs upstream/patches
+          cp -a "$overlay_dir/configs/." upstream/configs/
+          cp -a "$overlay_dir/patches/." upstream/patches/
+          echo "UPSTREAM_SHA=$(git -C upstream rev-parse HEAD)"
+          echo "UPSTREAM_SUBJECT=$(git -C upstream log -1 --format=%s)"
+          echo "OVERLAY_SHA=$(git rev-parse HEAD)"
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache \
+            /usr/share/swift /usr/local/share/boost /usr/lib/jvm /usr/local/lib/node_modules \
+            /opt/microsoft /usr/share/miniconda /usr/local/graalvm /usr/local/.ghcup
+          sudo apt-get clean
+          sudo swapoff -a || true
+          df -h /
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk \
+            gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip \
+            p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
+            texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Cache downloads and ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            upstream/dl
+            upstream/.ccache
+          key: zwrt-${{ matrix.device }}-${{ needs.prepare.outputs.version_number }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-${{ matrix.device }}-${{ needs.prepare.outputs.version_number }}-
+            zwrt-${{ matrix.device }}-
+            zwrt-f7005mv3-
+
+      - name: ccache stats (restored)
+        working-directory: upstream
+        run: |
+          echo "===== ccache 统计（缓存恢复后）====="
+          ccache -s || true
+
+      - name: Update and install feeds
+        working-directory: upstream
+        run: |
+          cat feeds.conf.default
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Patch ddns-scripts (sync LuCI registered IP after update)
+        working-directory: upstream
+        run: |
+          git -C feeds/packages apply "$GITHUB_WORKSPACE/fxfall[ZWRT]/patches/ddns-scripts/0001-dynamic_dns_updater-sync-ipfile.patch"
+          grep -n 'sync registered IP' feeds/packages/net/ddns-scripts/files/usr/lib/ddns/dynamic_dns_updater.sh
+
+      - name: Patch fwupdate (device-aware release image + default repo)
+        working-directory: upstream
+        run: |
+          git apply "$GITHUB_WORKSPACE/fxfall[ZWRT]/patches/fwupdate/0001-fwupdate-device-image-and-default-repo.patch"
+          grep -n 'uioprr/ZWRT\|squashfs-sysupgrade' package/utils/fwupdate/files/fwupdate.uc package/utils/fwupdate/files/fwupdate.config
+
+      - name: Set firmware version
+        working-directory: upstream
+        env:
+          VERSION_NUMBER: ${{ needs.prepare.outputs.version_number }}
+        run: |
+          printf '\n# CI: 固件版本号取自 overlay 日期与提交\nVERSION_NUMBER:=%s\nVERSION_CODE:=%s\n' \
+            "$VERSION_NUMBER" "$VERSION_NUMBER" >> include/version.mk
+          tail -n 4 include/version.mk
+
+      - name: Patch feeds
+        working-directory: upstream
+        run: |
+          python3 - <<'PY'
+          p = "feeds/packages/libs/libffi/Makefile"
+          s = open(p).read()
+          old = "\t$(CP) \\\n\t\t$(PKG_BUILD_DIR)/$(GNU_TARGET_NAME)*/fficonfig.h"
+          new = "\t-$(CP) \\\n\t\t$(PKG_BUILD_DIR)/*/fficonfig.h"
+          if old in s:
+              s = s.replace(old, new)
+              print("patched (exact)")
+          else:
+              s = s.replace("$(PKG_BUILD_DIR)/$(GNU_TARGET_NAME)*/fficonfig.h",
+                            "$(PKG_BUILD_DIR)/*/fficonfig.h")
+              s = s.replace("\t$(CP) \\\n\t\t$(PKG_BUILD_DIR)/*/fficonfig.h",
+                            "\t-$(CP) \\\n\t\t$(PKG_BUILD_DIR)/*/fficonfig.h")
+              print("patched (fallback)")
+          open(p, "w").write(s)
+          PY
+          grep -n "fficonfig" feeds/packages/libs/libffi/Makefile
+
+      - name: Patch zte kernel config (enable INET/NETLINK diag for sing-box)
+        working-directory: upstream
+        run: |
+          python3 - <<'PY'
+          p = "target/linux/zte/zx279133/config-7.3"
+          want = ["CONFIG_INET_DIAG=m", "CONFIG_INET_TCP_DIAG=m", "CONFIG_INET_UDP_DIAG=m",
+                  "CONFIG_INET_RAW_DIAG=m", "CONFIG_NETLINK_DIAG=m"]
+          lines = open(p).read().splitlines()
+          todo = {w.split('=')[0]: w for w in want}
+          out = []
+          for l in lines:
+              k = l.split('=')[0].strip()
+              if k.startswith('# '):
+                  k = k[2:].replace(' is not set', '').strip()
+              if k in todo:
+                  out.append(todo.pop(k))
+              else:
+                  out.append(l)
+          out += list(todo.values())
+          open(p, 'w').write('\n'.join(out) + '\n')
+          print('patched', p)
+          PY
+          grep -nE '^CONFIG_(INET_DIAG|INET_TCP_DIAG|INET_UDP_DIAG|INET_RAW_DIAG|NETLINK_DIAG)=m' target/linux/zte/zx279133/config-7.3
+
+      - name: Apply config
+        working-directory: upstream
+        env:
+          CONFIG_FILE: ${{ github.workspace }}/${{ matrix.config }}
+          DEVICE: ${{ matrix.device }}
+        run: |
+          set -uo pipefail
+          CFG="${CONFIG_FILE}"
+          if [ ! -f "$CFG" ]; then
+            echo "::error::配置文件不存在: $CFG"
+            exit 1
+          fi
+          echo "config file: $CFG"
+          echo "device (matrix): $DEVICE"
+          cp "$CFG" .config
+          if ! make defconfig; then
+            echo "::error::make defconfig 失败"
+            exit 1
+          fi
+
+          # 强制关闭 ruby YJIT（避免 rust/host 被拉入）
+          if grep -q '^CONFIG_RUBY_ENABLE_YJIT=y' .config; then
+            sed -i 's/^CONFIG_RUBY_ENABLE_YJIT=y/# CONFIG_RUBY_ENABLE_YJIT is not set/' .config
+            make defconfig
+          fi
+          echo "RUBY_ENABLE_YJIT=y 次数: $(grep -c '^CONFIG_RUBY_ENABLE_YJIT=y' .config || true)"
+          echo "rust host 依赖来源:"
+          grep -rl --include=Makefile 'rust/host' package/feeds feeds 2>/dev/null | head -10 || true
+
+          echo "===== 配置硬校验（配置文件里每个 CONFIG_PACKAGE_*=y）====="
+          miss=0
+          req="$(grep -oE '^CONFIG_PACKAGE_[A-Za-z0-9_.+-]+=y' "$CFG" | cut -d= -f1 | sort -u)"
+          for sym in $req; do
+            if grep -q "^${sym}=y" .config; then
+              echo "OK   ${sym#CONFIG_PACKAGE_}"
+            else
+              echo "::error::配置未生效: ${sym#CONFIG_PACKAGE_}"
+              miss=1
+            fi
+          done
+          if grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config; then
+            echo "OK   device ${DEVICE}"
+          else
+            echo "::error::目标设备 ${DEVICE} 未选中"
+            miss=1
+          fi
+          echo "===== 固件配置 ====="
+          grep -E '^(CONFIG_TARGET_zte|CONFIG_VERSION_NUMBER|CONFIG_LUCI_LANG|CONFIG_CCACHE)' .config || true
+          exit $miss
+
+      - name: Download sources
+        working-directory: upstream
+        run: |
+          make download -j"$(nproc)" || make download -j8
+          # 只清理 dl/ 顶层的 0/小文件（tarball 都在顶层）；不能递归：dl/go-mod-cache 里
+          # 有很多 <1KB 的 Go 源码/模块文件，删了会让 ddns-go 等编译报 undefined: base64Encode 等
+          find dl -maxdepth 1 -type f -size -1024c -exec rm -f {} \;
+
+      - name: Build firmware
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -o pipefail
+          rc=0
+          make -j"$(nproc)" 2>&1 | tee build.log || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "===== 构建失败 (rc=$rc)，定位失败包 ====="
+            grep -E "ERROR: package/.* failed to build" build.log | tail -5 || true
+            failpkg=$(grep -oE "ERROR: package/[^ ]+ failed to build" build.log | tail -1 | sed -E 's#ERROR: (.*) failed to build#\1#')
+            if [ -n "$failpkg" ]; then
+              echo "===== 单包详细日志: $failpkg ====="
+              make "$failpkg/compile" V=s -j1 2>&1 | tail -150 || true
+            fi
+            echo "===== 磁盘使用 ====="; df -h / || true
+            for f in $(find logs -type f -name "*.txt" 2>/dev/null | tail -5); do
+              echo "--- $f"; tail -60 "$f"
+            done
+            exit "$rc"
+          fi
+          echo "===== ccache 统计 ====="
+          CCACHE_DIR="$PWD/.ccache" ccache -s || true
+
+      - name: ccache stats (build finished)
+        working-directory: upstream
+        if: always()
+        run: |
+          echo "===== ccache 统计（构建结束）====="
+          ccache -s || true
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-${{ matrix.device }}-buildlogs
+          path: |
+            upstream/build.log
+            upstream/logs
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Collect images
+        working-directory: upstream
+        env:
+          DEVICE: ${{ matrix.device }}
+          VERSION_NUMBER: ${{ needs.prepare.outputs.version_number }}
+          OVERLAY_COMMIT: ${{ needs.prepare.outputs.overlay_commit_full }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref || 'master' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          device="${DEVICE}"
+          [ -n "$device" ] || { echo "::error::未解析到设备名"; exit 1; }
+          SRC="bin/targets/${TARGET}/${SUBTARGET}"
+          ls -lh "$SRC"
+          mkdir -p release
+          cp -v "$SRC"/*"${device}"*squashfs-sysupgrade.bin release/
+          # 记录镜像里的 DISTRIB_REVISION（= scripts/getver.sh），release job 用它给
+          # fwupdate 生成 zwrt-<device>-<revision>-squashfs-sysupgrade.bin
+          REV="$(bash scripts/getver.sh)"
+          echo "revision=${REV}"
+          if ! printf '%s\n' "$REV" | grep -qE '^r[0-9]+(\+[0-9]+)?-[0-9a-f]+$'; then
+            echo "::error::getver.sh 输出的版本号不是 fwupdate 可识别的格式: $REV"
+            exit 1
+          fi
+          if ls "$SRC"/*"${device}"*initramfs.itb >/dev/null 2>&1; then
+            cp -v "$SRC"/*"${device}"*initramfs.itb release/
+          else
+            echo "::warning::未找到 ${device} 的 initramfs.itb（该机型可能不生成）"
+          fi
+          cp -v "$SRC"/*"${device}"*.manifest release/ 2>/dev/null || true
+          {
+            echo "version=${VERSION_NUMBER}"
+            echo "config_file=${{ matrix.config }}"
+            echo "device=${device}"
+            echo "overlay_commit=${OVERLAY_COMMIT}"
+            echo "upstream=fxfall/ZWRT@${UPSTREAM_REF}/$(git rev-parse --short=10 HEAD)"
+            echo "revision=${REV}"
+            echo "built_at=$(date -u +%FT%TZ)"
+          } > "release/build-info-${device}.txt"
+          files=()
+          for f in release/*.bin release/*.itb; do [ -f "$f" ] && files+=("$(basename "$f")"); done
+          ( cd release && sha256sum "${files[@]}" > sha256sums && cat sha256sums )
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-${{ matrix.device }}-firmware
+          path: |
+            upstream/release/*
+            upstream/build.log
+          if-no-files-found: error
+          retention-days: 15
+
+  release:
+    needs: [prepare, build]
+    if: ${{ inputs.release_type != 'none' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout overlay
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v6
+        with:
+          pattern: zwrt-*-firmware
+          path: dist
+
+      - name: Collect release assets
+        id: assets
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          revision=''
+          while IFS= read -r info; do
+            dev="$(awk -F= '$1=="device"{print $2}' "$info")"
+            rev="$(awk -F= '$1=="revision"{print $2}' "$info")"
+            [[ $dev == zte_f7005mv3 || $dev == star_sg350h ]] || { echo "unexpected device: $dev" >&2; exit 1; }
+            [[ $rev =~ ^r[0-9]+(\+[0-9]+)?-[0-9a-f]+$ ]] || { echo "bad revision: $rev" >&2; exit 1; }
+            [[ -z $revision || $revision == "$rev" ]] || { echo '::error::Revision mismatch'; exit 1; }
+            revision=$rev
+            src="$(find dist -type f -name "zwrt-zte-zx279133-${dev}-squashfs-sysupgrade.bin" -size +0c -print -quit)"
+            [[ -n $src ]] || { echo "missing sysupgrade image for $dev" >&2; exit 1; }
+            dst="release-assets/zwrt-${dev}-${rev}-squashfs-sysupgrade.bin"
+            cp -v "$src" "$dst"
+          done < <(find dist -type f -name 'build-info-*.txt' | sort)
+          count=$(find release-assets -type f -name 'zwrt-*-squashfs-sysupgrade.bin' | wc -l)
+          if [[ $count -ne 2 ]]; then
+            echo '::error::Both devices required for release' >&2
+            exit 1
+          fi
+          sha256sum release-assets/*.bin
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          ls -la release-assets
+
+      - name: Build release body
+        id: release_body
+        env:
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+          OVERLAY_COMMIT: ${{ needs.prepare.outputs.overlay_commit }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref || 'master' }}
+        run: |
+          {
+            printf '%s\n' "$RELEASE_NOTES"
+            echo ""
+            echo "---"
+            echo ""
+            echo "- 源码：fxfall/ZWRT @${UPSTREAM_REF}（构建时拉取最新）"
+            echo "- 叠加层：${GITHUB_REPOSITORY} @${OVERLAY_COMMIT}"
+            echo "- 设备：F7005MV3（zte_f7005mv3）、SG350H（star_sg350h）"
+            echo "- 软件调整：HomeProxy / sing-box / SmartDNS / ddns-scripts；移除 OpenClash；固件在线升级（fwupdate）"
+          } > /tmp/release_body.md
+          {
+            echo "body<<EOF"
+            cat /tmp/release_body.md
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify release tag
+        env:
+          RELEASE_TAG: ${{ format('{0}-{1}', needs.prepare.outputs.date, needs.prepare.outputs.overlay_commit) }}
+          BUILD_COMMIT: ${{ needs.prepare.outputs.overlay_commit_full }}
+        run: |
+          set -euo pipefail
+          expected=$(git rev-parse --verify "${BUILD_COMMIT}^{commit}")
+          tag_ref="refs/tags/${RELEASE_TAG}"
+          refs=$(git ls-remote --tags origin "$tag_ref" "$tag_ref^{}")
+          tag_object=$(awk -v ref="$tag_ref" '$2 == ref { print $1 }' <<< "$refs")
+          tag_commit=$(awk -v ref="$tag_ref^{}" '$2 == ref { print $1 }' <<< "$refs")
+          if [ -z "$tag_object" ]; then
+            echo "Release tag ${RELEASE_TAG} does not exist; it will be created at ${expected}."
+            exit 0
+          fi
+          tag_commit="${tag_commit:-$tag_object}"
+          if [ "$tag_commit" != "$expected" ]; then
+            echo "Release tag ${RELEASE_TAG} points to ${tag_commit}, not build commit ${expected}." >&2
+            exit 1
+          fi
+          echo "Release tag ${RELEASE_TAG} already points to build commit ${expected}."
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ format('{0}-{1}', needs.prepare.outputs.date, needs.prepare.outputs.overlay_commit) }}
+          target_commitish: ${{ needs.prepare.outputs.overlay_commit_full }}
+          name: ${{ format('{0} - ZWRT ZTE ZX279133 Build ({1})', needs.prepare.outputs.date, needs.prepare.outputs.overlay_commit) }}
+          body: ${{ steps.release_body.outputs.body }}
+          draft: false
+          prerelease: ${{ inputs.release_type == 'prerelease' }}
+          files: |
+            release-assets/*.bin
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
