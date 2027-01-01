@@ -1,0 +1,26 @@
+From: naoki66 <naoki66@qq.com>
+Subject: [PATCH] luci-mod-system: remove the Plugins page from the System menu
+
+Rebased (upstream reordered the Plugins entry to order 3).
+---
+--- a/modules/luci-mod-system/root/usr/share/luci/menu.d/luci-mod-system.json
++++ b/modules/luci-mod-system/root/usr/share/luci/menu.d/luci-mod-system.json
+@@ -82,18 +82,6 @@
+ 		}
+ 	},
+ 
+-	"admin/system/plugins": {
+-		"title": "Plugins",
+-		"order": 3,
+-		"action": {
+-			"type": "view",
+-			"path": "system/plugins"
+-		},
+-		"depends": {
+-			"acl": [ "luci-mod-system-plugins" ]
+-		}
+-	},
+-
+ 	"admin/system/startup": {
+ 		"title": "Startup",
+ 		"order": 45,

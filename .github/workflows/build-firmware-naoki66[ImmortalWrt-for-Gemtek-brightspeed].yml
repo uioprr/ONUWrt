@@ -1,0 +1,426 @@
+name: Build Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'Upstream naoki66/ImmortalWrt-for-Gemtek-brightspeed ref'
+        required: false
+        default: 'master'
+        type: string
+      release_type:
+        description: 'Release Type'
+        required: true
+        default: 'none'
+        type: choice
+        options:
+          - none
+          - release
+          - prerelease
+      release_notes:
+        description: 'Release Notes'
+        required: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      date: ${{ steps.version.outputs.date }}
+      fork_commit: ${{ steps.version.outputs.fork_commit }}
+      fork_commit_full: ${{ steps.version.outputs.fork_commit_full }}
+      version_number: ${{ steps.version.outputs.version_number }}
+    steps:
+      - name: Checkout fork overlay metadata
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Generate build version
+        id: version
+        run: |
+          build_date=$(TZ=Asia/Shanghai date +'%Y%m%d')
+          fork_commit_full=$(git rev-parse HEAD)
+          fork_commit=$(git rev-parse --short=8 HEAD)
+          version_number="${build_date}-${fork_commit}"
+
+          echo "date=$build_date" >> "$GITHUB_OUTPUT"
+          echo "fork_commit=$fork_commit" >> "$GITHUB_OUTPUT"
+          echo "fork_commit_full=$fork_commit_full" >> "$GITHUB_OUTPUT"
+          echo "version_number=$version_number" >> "$GITHUB_OUTPUT"
+          echo "Build version: ImmortalWrt-for-Gemtek-brightspeed overlay $version_number (upstream ref ${{ inputs.upstream_ref || 'master' }})"
+
+  build:
+    needs: prepare
+    # Pin the runner image: ubuntu-latest migrates to Ubuntu 26 from 2026-10-19
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - device: xg2010g
+            device_model: XG2010G
+            config_seed: 2010.config
+            profile: gemtek_xg2010g-ubi
+          - device: xg-040g-tf
+            device_model: XG-040G-TF
+            config_seed: 040-tf.config
+            profile: nokia_xg-040g-tf-ubi
+    steps:
+      - name: Checkout upstream source
+        uses: actions/checkout@v6
+        with:
+          repository: naoki66/ImmortalWrt-for-Gemtek-brightspeed
+          ref: ${{ inputs.upstream_ref || 'master' }}
+          fetch-depth: 0
+
+      - name: Checkout fork overlay
+        uses: actions/checkout@v6
+        with:
+          path: overlay-src
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+
+      - name: Apply overlay
+        run: |
+          overlay_dir='overlay-src/naoki66[ImmortalWrt-for-Gemtek-brightspeed]'
+          echo "overlay-src/" >> .git/info/exclude
+          mkdir -p target/linux/airoha/patches-6.18
+          cp -v "$overlay_dir"/patches/target/linux/airoha/patches-6.18/9999-47-*.patch \
+            target/linux/airoha/patches-6.18/
+          # 2026-12-30：上游 patches/feeds 里 argon/luci/rtp2httpd 的补丁对未 pin 的
+          # feed HEAD 已失效，用本地重基后的版本覆盖；feed 补丁脚本换成容忍陈旧补丁的版本
+          cp -a "$overlay_dir/patches/feeds/." patches/feeds/
+          cp -v "$overlay_dir/scripts/apply-feed-patches.sh" scripts/apply-feed-patches.sh
+          echo "UPSTREAM_SHA=$(git rev-parse HEAD)"
+          echo "UPSTREAM_SUBJECT=$(git log -1 --format=%s)"
+          echo "OVERLAY_SHA=$(git -C overlay-src rev-parse HEAD)"
+
+      - name: Restore Build/gzip image command removed upstream
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('include/image-commands.mk')
+          s = p.read_text()
+          if 'define Build/gzip\n' in s:
+              print('Build/gzip already present')
+          else:
+              anchor = 'define Build/gzip-filename\n'
+              assert anchor in s, 'gzip-filename anchor missing'
+              block = ('define Build/gzip\n'
+                       '\t$(STAGING_DIR_HOST)/bin/gzip -f -9n -c $@ $(1) > $@.new\n'
+                       '\t@mv $@.new $@\n'
+                       'endef\n\n')
+              p.write_text(s.replace(anchor, block + anchor, 1))
+              print('restored Build/gzip in include/image-commands.mk')
+          PY
+
+      - name: Setup build environment
+        run: |
+          sudo apt update
+          sudo apt install -y build-essential clang llvm libclang-dev libbpf-dev cmake pkg-config curl xz-utils zstd gcc g++ binutils bzip2 gawk gettext git libncurses-dev libssl-dev python3 python3-setuptools rsync unzip wget xsltproc zlib1g-dev file which perl sed make patch
+
+      - name: Install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          bash scripts/fix-stale-golang-host.sh
+
+      - name: Select feed providers
+        run: FEED_PATCHES_STRICT=1 bash scripts/select-feed-providers.sh
+
+      - name: Apply feed patches
+        run: FEED_PATCHES_STRICT=1 bash scripts/apply-feed-patches.sh
+
+      - name: Allow online cargo fetch for onu_config Rust packages
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          for rel in ('feeds/onu_config/airoha-pon-daemons/Makefile',
+                      'feeds/onu_config/airoha-ponctl/Makefile'):
+              path = Path(rel)
+              if not path.exists():
+                  continue
+              text = path.read_text()
+              if 'PKG_SKIP_DOWNLOAD' in text:
+                  continue
+              needle = 'include $(INCLUDE_DIR)/rust-package.mk\n'
+              if needle not in text:
+                  print(f'skip {rel}: rust-package.mk include not found')
+                  continue
+              text = text.replace(
+                  needle,
+                  needle + '\n# feed has no cargo vendor tarball; let cargo fetch crates\nPKG_SKIP_DOWNLOAD:=1\n',
+                  1,
+              )
+              path.write_text(text)
+              print(f'patched {rel}')
+          PY
+
+      - name: Move WireGuard menu entry into VPN menu
+        run: |
+          menu=feeds/luci/protocols/luci-proto-wireguard/root/usr/share/luci/menu.d/luci-proto-wireguard.json
+          test -f "$menu"
+          sed -i 's#"admin/status/wireguard"#"admin/vpn/wireguard"#' "$menu"
+          grep -q '"admin/vpn/wireguard"' "$menu"
+          echo "WireGuard LuCI menu entry moved to admin/vpn/wireguard"
+
+      - name: Configure
+        env:
+          CONFIG_SEED: ${{ matrix.config_seed }}
+          DEVICE_MODEL: ${{ matrix.device_model }}
+          DEVICE_PROFILE: ${{ matrix.profile }}
+          BUILD_DATE: ${{ needs.prepare.outputs.date }}
+          REPO_COMMIT: ${{ needs.prepare.outputs.fork_commit }}
+          OVERLAY_DIR: "overlay-src/naoki66[ImmortalWrt-for-Gemtek-brightspeed]"
+        run: |
+          bash scripts/prepare-firmware-config.sh "$CONFIG_SEED" .config
+          python3 "$OVERLAY_DIR/scripts/apply_config_tweaks.py" \
+            "$OVERLAY_DIR/configs/software-tweaks.conf" .config
+          # 先让 defconfig 补齐/校正配置，再写入版本字段，避免被默认值覆盖
+          make defconfig
+          upstream_commit=$(git rev-parse --short=8 HEAD)
+          version_code="${BUILD_DATE}-${REPO_COMMIT}-${upstream_commit}"
+          BUILD_DATE="$BUILD_DATE" \
+          BUILD_ID="$version_code" \
+          REPO_COMMIT="$REPO_COMMIT" \
+          UPSTREAM_COMMIT="$upstream_commit" \
+          VERSION_CODE="$version_code" \
+          bash scripts/set-build-version.sh .config
+          python3 "$OVERLAY_DIR/scripts/verify_config_tweaks.py" \
+            --config .config \
+            --require-target "CONFIG_TARGET_airoha_an7581_DEVICE_${DEVICE_PROFILE}=y"
+          bash scripts/check-distfeeds.sh
+          bash scripts/check-gemtek-profile-isolation.sh --config .config
+          grep -q '^CONFIG_VERSION_DIST="ImmortalWrt naoki66 ' .config
+          grep -q "^CONFIG_VERSION_PRODUCT=\"${DEVICE_MODEL}\"" .config
+          grep -q '^CONFIG_VERSION_NUMBER="' .config
+          grep -q '^CONFIG_USE_RUST_TOOLCHAIN=y$' .config
+          grep -q '^CONFIG_RUST_TOOLCHAIN_PREBUILT=y$' .config
+          grep -E 'CONFIG_(IMAGEOPT|EXTRA_IMAGE_NAME|VERSIONOPT|VERSION_DIST|VERSION_PRODUCT|VERSION_NUMBER|VERSION_CODE|VERSION_FILENAMES|VERSION_CODE_FILENAMES)[= ]' .config
+
+      # honk-core is a pinned prebuilt archive downloaded and hash-verified by
+      # honk/Makefile, so no Zig/Rust host toolchain is installed here. The
+      # script only fails when the feed is missing or still the old source-build
+      # layout; it exits 0 when honk is not selected.
+      - name: Verify honk feed
+        shell: bash
+        run: bash scripts/prepare-honk-core.sh .config
+
+      - name: Verify libffi build dependency
+        run: |
+          test -f package/libs/libffi/Makefile
+          awk '
+            /^Source-Makefile:/ { in_libffi = ($2 == "package/libs/libffi/Makefile") }
+            in_libffi && /^Package: libffi$/ { have_package = 1 }
+            in_libffi && /^Build-Types:/ {
+              for (i = 2; i <= NF; i++) if ($i == "host") have_host = 1
+            }
+            END {
+              if (!have_package || !have_host) {
+                print "libffi package with host build support is missing from package metadata" > "/dev/stderr"
+                exit 1
+              }
+            }
+          ' tmp/.packageinfo
+
+      - name: Download sources
+        shell: bash
+        run: |
+          make download -j$(nproc) BUILD_LOG=1 2>&1 | tee download.log
+
+      - name: Build Firmware
+        shell: bash
+        run: |
+          make -j2 world BUILD_LOG=1 2>&1 | tee build.log
+
+      - name: Verbose retry on build failure
+        if: failure()
+        shell: bash
+        run: |
+          bash scripts/summarize-build-errors.sh build.log || true
+          failed_pkg=$(grep 'ERROR:.*failed to build' build.log | head -1 | sed 's/.*ERROR: \(.*\) failed to build.*/\1/' || true)
+          if [ -n "$failed_pkg" ]; then
+            echo "=== Rebuilding $failed_pkg with V=s ==="
+            retry_status=0
+            if [ "$failed_pkg" = "target/linux" ]; then
+              make target/linux/install V=s -j1 2>&1 | tee build-verbose.log || retry_status=$?
+            else
+              make "${failed_pkg}/compile" BUILD_LOG=1 V=s -j1 2>&1 | tee build-verbose.log || retry_status=$?
+            fi
+            echo "=== First errors in build-verbose.log ==="
+            grep -nE "error:|Error [0-9]|FAILED|Patch failed|No rule to make target" build-verbose.log | head -40 || true
+            echo "=== tail of build-verbose.log ==="
+            tail -80 build-verbose.log || true
+            exit "$retry_status"
+          else
+            echo "No failing package found in build.log" >&2
+            tail -150 build.log || true
+          fi
+
+      - name: Verify 10G PCS patch and device isolation
+        env:
+          DEVICE_PROFILE: ${{ matrix.profile }}
+          OVERLAY_DIR: "overlay-src/naoki66[ImmortalWrt-for-Gemtek-brightspeed]"
+        run: |
+          pcs_dir=$(find build_dir -type d -path '*/drivers/net/pcs/airoha' -print -quit)
+          test -n "$pcs_dir"
+          echo "PCS source dir: $pcs_dir"
+          grep -q 'an7581_pcs_phya_link_up' "$pcs_dir/pcs-an7581.c"
+          grep -q 'same speed, skipping global reset' "$pcs_dir/pcs-an7581.c"
+          grep -q 'msleep(80)' "$pcs_dir/pcs-an7581.c"
+          grep -q 'speed_changed' "$pcs_dir/pcs-airoha-common.c"
+          ls target/linux/airoha/patches-6.18 | grep -q '^9999-47'
+          echo "10G USXGMII speed-change patch verified in kernel build tree"
+          kernel_config=$(find build_dir/target-*/linux-airoha_an7581 -path '*/linux-*/.config' -print -quit)
+          manifest=$(find bin/targets/airoha/an7581 -maxdepth 1 -type f -name '*manifest' -print -quit)
+          test -n "$kernel_config"
+          test -n "$manifest"
+          python3 "$OVERLAY_DIR/scripts/verify_config_tweaks.py" \
+            --config .config \
+            --manifest "$manifest"
+          bash scripts/check-gemtek-profile-isolation.sh \
+            --config .config \
+            --kernel-config "$kernel_config" \
+            --manifest "$manifest"
+          image=$(find bin/targets/airoha/an7581 -maxdepth 1 -type f \
+            -name "*-${DEVICE_PROFILE}-squashfs-sysupgrade.itb" -size +0c -print -quit)
+          test -n "$image"
+          echo "Firmware artifact verified: $image"
+
+      - name: Check build status
+        if: always()
+        run: |
+          if [ -f build.log ]; then
+            bash scripts/summarize-build-errors.sh build.log || true
+            tail -100 build.log
+          fi
+          echo "=== Disk usage ==="
+          df -h / || true
+          du -sh build_dir staging_dir dl 2>/dev/null || true
+          echo "=== Recent build logs ==="
+          find logs -type f -name '*.txt' 2>/dev/null | sort | tail -20 || true
+          for f in logs/target/linux/*install*.txt logs/target/linux/*install*.log; do
+            [ -f "$f" ] && { echo "--- $f"; tail -120 "$f"; }
+          done || true
+          echo "=== List all files in bin/targets/airoha/an7581/ ==="
+          ls -la bin/targets/airoha/an7581/ 2>/dev/null || echo "No files found in an7581 directory"
+          echo "=== List all files in bin/targets/airoha/ ==="
+          ls -la bin/targets/airoha/ 2>/dev/null || echo "No files found in airoha directory"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: gemtek-${{ matrix.device }}-firmware
+          path: |
+            download.log
+            build.log
+            build-verbose.log
+            logs/
+            bin/targets/airoha/an7581/*.itb
+            bin/targets/airoha/an7581/*manifest
+            bin/targets/airoha/an7581/config.buildinfo
+            bin/targets/airoha/an7581/feeds.buildinfo
+            bin/targets/airoha/an7581/version.buildinfo
+            bin/targets/airoha/an7581/sha256sums
+          retention-days: 30
+        if: always()
+
+  release:
+    needs: [prepare, build]
+    if: ${{ inputs.release_type != 'none' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v6
+        with:
+          pattern: gemtek-*-firmware
+          path: dist
+
+      - name: Validate release images
+        run: |
+          for profile in gemtek_xg2010g-ubi nokia_xg-040g-tf-ubi; do
+            found=$(find dist -type f -name "*-${profile}-squashfs-sysupgrade.itb" -size +0c -print -quit)
+            if [ -z "$found" ]; then
+              echo "missing sysupgrade image for $profile" >&2
+              exit 1
+            fi
+            echo "Found $found ($(du -h "$found" | cut -f1))"
+          done
+          find dist -type f -name '*.itb' -print
+
+      - name: Collect release assets
+        run: |
+          mkdir -p release-assets
+          find dist -type f -name '*.itb' -size +0c -exec cp -v {} release-assets/ \;
+          ls -la release-assets
+
+      - name: Build release body
+        id: release_body
+        env:
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+          FORK_COMMIT: ${{ needs.prepare.outputs.fork_commit }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref || 'master' }}
+        run: |
+          {
+            printf '%s\n' "$RELEASE_NOTES"
+            echo ""
+            echo "---"
+            echo ""
+            echo "- 源码：naoki66/ImmortalWrt-for-Gemtek-brightspeed @${UPSTREAM_REF}（构建时拉取最新）"
+            echo "- 叠加层：uioprr/ONUWrt @${FORK_COMMIT}"
+            echo "- 设备：XG2010G（gemtek_xg2010g-ubi）、XG-040G-TF（nokia_xg-040g-tf-ubi）"
+            echo "- 软件调整：删除 OpenClash / EasyTier / ZeroTier，增加 WireGuard；10G USXGMII 降速重连修复（9999-47）"
+          } > /tmp/release_body.md
+          {
+            echo "body<<EOF"
+            cat /tmp/release_body.md
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify release tag
+        env:
+          RELEASE_TAG: ${{ format('{0}-{1}', needs.prepare.outputs.date, needs.prepare.outputs.fork_commit) }}
+          BUILD_COMMIT: ${{ needs.prepare.outputs.fork_commit_full }}
+        run: |
+          set -euo pipefail
+          expected=$(git rev-parse --verify "${BUILD_COMMIT}^{commit}")
+          tag_ref="refs/tags/${RELEASE_TAG}"
+          refs=$(git ls-remote --tags origin "$tag_ref" "$tag_ref^{}")
+          tag_object=$(awk -v ref="$tag_ref" '$2 == ref { print $1 }' <<< "$refs")
+          tag_commit=$(awk -v ref="$tag_ref^{}" '$2 == ref { print $1 }' <<< "$refs")
+          if [ -z "$tag_object" ]; then
+            echo "Release tag ${RELEASE_TAG} does not exist; it will be created at ${expected}."
+            exit 0
+          fi
+          tag_commit="${tag_commit:-$tag_object}"
+          if [ "$tag_commit" != "$expected" ]; then
+            echo "Release tag ${RELEASE_TAG} points to ${tag_commit}, not build commit ${expected}." >&2
+            exit 1
+          fi
+          echo "Release tag ${RELEASE_TAG} already points to build commit ${expected}."
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ format('{0}-{1}', needs.prepare.outputs.date, needs.prepare.outputs.fork_commit) }}
+          target_commitish: ${{ needs.prepare.outputs.fork_commit_full }}
+          name: ${{ format('{0} - Gemtek XG2010G / XG-040G-TF Build ({1})', needs.prepare.outputs.date, needs.prepare.outputs.fork_commit) }}
+          body: ${{ steps.release_body.outputs.body }}
+          draft: false
+          prerelease: ${{ inputs.release_type == 'prerelease' }}
+          files: |
+            release-assets/*.itb
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,231 @@
+From: Orangeyoo@50848 <orangeyoo@50848>
+Subject: [PATCH] net: pcs: airoha: AN7581: reset USXGMII PCS on speed change
+
+Port the orangeyoo "hold USXGMII global reset 80ms and skip on same
+speed" fix onto the naoki66 6.18 tree:
+
+The global digital reset in an7581_pcs_phya_link_up() asserts
+XFI_RXPCS_RST_N, wiping the latched USXGMII AN word (lpa=0). Holding
+reset for only 100-200us is below the RTL8261N SerDes loss-of-link
+threshold (measured between 20ms and 35ms), so the PHY never re-sends
+its USXGMII AN word and the 10G port drops down and stays stuck after
+a speed change (e.g. a sleeping client dropping 2.5G/10G to 100M).
+
+This tree already has the rate-adaptation fix (620), the relink after
+USXGMII renegotiation (9999-45) and removed the old unconditional TXPCS
+reset (621). Restore a link_up hook for AN7581 that:
+
+1. skips the global reset on the first link_up after bringup();
+2. skips the global reset when the negotiated speed is unchanged
+   (cable replug / same-speed relink), avoiding wiping the AN word;
+3. when a speed change requires the global reset so RX reconfigures,
+   holds reset for msleep(80) so the peer PHY reliably detects SerDes
+   link loss and re-runs USXGMII in-band AN.
+
+Ported from orangeyoo/XG2010G-AN7581-OpenWrt-iStoreOS-10G-PON
+(9999-426-net-pcs-airoha-reset-only-on-speed-change.patch), adapted to
+this tree's link_up(priv, index, interface) callback.
+---
+--- a/drivers/net/pcs/airoha/pcs-airoha-common.c
++++ b/drivers/net/pcs/airoha/pcs-airoha-common.c
+@@ -820,6 +820,8 @@
+ 		ret = data->bringup(priv, index, interface);
+ 		if (ret)
+ 			return ret;
++		priv->needs_full_init[index] = true;
++		priv->link_speed[index] = 0;
+ 	}
+ 
+ 	/* Set final configuration for various modes */
+@@ -1159,8 +1161,11 @@
+ 		}
+ 	}
+ 
++	priv->speed_changed[port->index] = priv->link_speed[port->index] != speed;
++	priv->link_speed[port->index] = speed;
++
+ 	if (data->link_up)
+-		data->link_up(priv, port->index);
++		data->link_up(priv, port->index, interface);
+ 
+ 	/* BPI BMI enable */
+ 	regmap_clear_bits(maps->pcs_mac, AIROHA_PCS_XFI_MAC_XFI_GIB_CFG,
+@@ -1676,6 +1681,7 @@
+ 	.alloc_regmap_fields = an7581_pcs_alloc_regmap_fields,
+ 	.bringup = an7581_pcs_bringup,
+ 	.rxlock_workaround = an7581_pcs_rxlock_workaround,
++	.link_up = an7581_pcs_phya_link_up,
+ };
+ 
+ static const struct airoha_pcs_match_data an7581_pcs_pon = {
+@@ -1686,6 +1692,7 @@
+ 	.alloc_regmap_fields = an7581_pcs_alloc_regmap_fields,
+ 	.bringup = an7581_pcs_bringup,
+ 	.rxlock_workaround = an7581_pcs_rxlock_workaround,
++	.link_up = an7581_pcs_phya_link_up,
+ 	.pon_start_rx = an7581_pcs_pon_start_rx,
+ 	.pon_retrain_rx = an7581_pcs_pon_retrain_rx,
+ 	.pon_stop_rx = an7581_pcs_pon_stop_rx,
+@@ -1697,6 +1704,7 @@
+ 	.usxgmii_ber_time_fixup = true,
+ 	.alloc_regmap_fields = an7581_pcs_pcie_alloc_regmap_fields,
+ 	.bringup = an7581_pcs_bringup,
++	.link_up = an7581_pcs_phya_link_up,
+ };
+ 
+ static const struct airoha_pcs_match_data an7581_pcs_usb = {
+--- a/drivers/net/pcs/airoha/pcs-airoha.h
++++ b/drivers/net/pcs/airoha/pcs-airoha.h
+@@ -1667,6 +1667,11 @@
+ 	/* USXGMII rate adaptation currently programmed, per PCS instance. */
+ 	int usxgmii_rate_adapt_speed[2];
+ 
++	/* USXGMII speed-change tracking for the AN7581 global reset. */
++	bool needs_full_init[2];
++	int link_speed[2];
++	bool speed_changed[2];
++
+ 	struct reset_control *xfi_rst;
+ 	struct reset_control_bulk_data rsts[AIROHA_PCS_MAX_NUM_RSTS];
+ 
+@@ -1713,7 +1718,8 @@
+ 	int (*alloc_regmap_fields)(struct airoha_pcs_priv *priv);
+ 	int (*bringup)(struct airoha_pcs_priv *priv,
+ 		       int index, phy_interface_t interface);
+-	void (*link_up)(struct airoha_pcs_priv *priv, int index);
++	void (*link_up)(struct airoha_pcs_priv *priv, int index,
++			phy_interface_t interface);
+ 	int (*rxlock_workaround)(struct airoha_pcs_priv *priv, int index);
+ 	int (*pon_start_rx)(struct airoha_pcs_priv *priv, int index,
+ 			    phy_interface_t interface);
+@@ -1741,6 +1747,8 @@
+ int an7581_pcs_pon_stop_rx(struct airoha_pcs_priv *priv, int index);
+ int an7581_pcs_usb_bringup(struct airoha_pcs_priv *priv,
+ 			   int index, phy_interface_t interface);
++void an7581_pcs_phya_link_up(struct airoha_pcs_priv *priv, int index,
++			     phy_interface_t interface);
+ 
+ int an7581_pcs_rxlock_workaround(struct airoha_pcs_priv *priv, int index);
+ #else
+@@ -1806,6 +1814,12 @@
+ 	return -EOPNOTSUPP;
+ }
+ 
++static inline void an7581_pcs_phya_link_up(struct airoha_pcs_priv *priv,
++					   int index,
++					   phy_interface_t interface)
++{
++}
++
+ static inline int an7581_pcs_rxlock_workaround(struct airoha_pcs_priv *priv,
+ 					       int index)
+ {
+@@ -1826,7 +1840,8 @@
+ int an7583_pcs_usb_phya_bringup(struct airoha_pcs_priv *priv,
+ 				int index, phy_interface_t interface);
+ 
+-void an7583_pcs_common_phya_link_up(struct airoha_pcs_priv *priv, int index);
++void an7583_pcs_common_phya_link_up(struct airoha_pcs_priv *priv, int index,
++				    phy_interface_t interface);
+ #else
+ static inline int an7583_pcs_pon_init(struct airoha_pcs_priv *priv)
+ {
+@@ -1866,7 +1881,8 @@
+ }
+ 
+ static inline void an7583_pcs_common_phya_link_up(struct airoha_pcs_priv *priv,
+-						  int index)
++						  int index,
++						  phy_interface_t interface)
+ {
+ }
+ #endif
+--- a/drivers/net/pcs/airoha/pcs-an7581.c
++++ b/drivers/net/pcs/airoha/pcs-an7581.c
+@@ -3461,6 +3461,74 @@
+ 	return an7581_pcs_phya_bringup(priv, index, interface);
+ }
+ 
++void an7581_pcs_phya_link_up(struct airoha_pcs_priv *priv, int index,
++			     phy_interface_t interface)
++{
++	struct regmap *pcs_pma = priv->pcs_pma[index];
++	u32 rst_mask = AIROHA_PCS_PMA_SW_HSG_RXPCS_RST_N |
++		       AIROHA_PCS_PMA_SW_HSG_TXPCS_RST_N |
++		       AIROHA_PCS_PMA_SW_XFI_RXPCS_BIST_RST_N |
++		       AIROHA_PCS_PMA_SW_XFI_RXPCS_RST_N |
++		       AIROHA_PCS_PMA_SW_XFI_TXPCS_RST_N |
++		       AIROHA_PCS_PMA_SW_TX_FIFO_RST_N |
++		       AIROHA_PCS_PMA_SW_REF_RST_N |
++		       AIROHA_PCS_PMA_SW_ALLPCS_RST_N |
++		       AIROHA_PCS_PMA_SW_PMA_RST_N |
++		       AIROHA_PCS_PMA_SW_TX_RST_N |
++		       AIROHA_PCS_PMA_SW_RX_RST_N |
++		       AIROHA_PCS_PMA_SW_RX_FIFO_RST_N;
++	u32 val;
++	int i;
++
++	if (interface != PHY_INTERFACE_MODE_USXGMII &&
++	    interface != PHY_INTERFACE_MODE_10GBASER)
++		return;
++
++	if (priv->needs_full_init[index]) {
++		priv->needs_full_init[index] = false;
++		dev_dbg(priv->dev, "link_up: skipping global reset (bringup just ran)\n");
++		return;
++	}
++
++	/* A same-speed relink keeps the partner sending its AN word; a global
++	 * reset would wipe the word the PCS already latched and the link then
++	 * drops again and stays down. Only a speed change needs the RX path
++	 * reconfigured.
++	 */
++	if (!priv->speed_changed[index]) {
++		dev_dbg(priv->dev, "link_up: same speed, skipping global reset\n");
++		return;
++	}
++
++	/* Wait for any ongoing PCS reset to complete before proceeding. */
++	for (i = 0; i < 50; i++) {
++		regmap_read(pcs_pma, AIROHA_PCS_PMA_SW_RST_SET, &val);
++		if ((val & rst_mask) == rst_mask)
++			break;
++		usleep_range(1000, 2000);
++	}
++
++	dev_dbg(priv->dev, "link_up: performing global digital reset\n");
++	an7581_pcs_cdr_reset(priv, index, interface, false);
++
++	/* Assert global reset (keep REF_RST_N high) */
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_SW_RST_SET,
++			   rst_mask, AIROHA_PCS_PMA_SW_REF_RST_N);
++
++	/* Hold reset long enough (>35ms) for the peer PHY (RTL8261N)
++	 * SerDes to detect link loss and re-run USXGMII in-band AN once
++	 * reset is released; 100-200us left AN stuck with lpa=0.
++	 */
++	msleep(80);
++
++	/* Deassert global reset */
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_SW_RST_SET, rst_mask);
++
++	usleep_range(5000, 7000);
++
++	an7581_pcs_cdr_reset(priv, index, interface, false);
++}
++
+ int an7581_pcs_usb_bringup(struct airoha_pcs_priv *priv,
+ 			   int index, phy_interface_t interface)
+ {
+--- a/drivers/net/pcs/airoha/pcs-an7583.c
++++ b/drivers/net/pcs/airoha/pcs-an7583.c
+@@ -2680,7 +2680,8 @@
+ 	return 0;
+ }
+ 
+-void an7583_pcs_common_phya_link_up(struct airoha_pcs_priv *priv, int index)
++void an7583_pcs_common_phya_link_up(struct airoha_pcs_priv *priv, int index,
++				    phy_interface_t interface)
+ {
+ 	struct regmap *pcs_pma = priv->pcs_pma[index];
+ 
