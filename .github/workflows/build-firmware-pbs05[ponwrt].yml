@@ -1,0 +1,498 @@
+name: Build Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'Upstream pbs05/ponwrt ref'
+        required: false
+        default: 'master'
+        type: string
+      release_type:
+        description: 'Release Type'
+        required: true
+        default: 'none'
+        type: choice
+        options:
+          - none
+          - release
+          - prerelease
+      release_notes:
+        description: 'Release Notes'
+        required: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  TARGET: airoha
+  # 按编译器内容哈希校验（避免 CI 每次重建工具链时间戳变化导致 ccache 失效）
+  CCACHE_COMPILERCHECK: content
+  CCACHE_SLOPPINESS: file_macro,locale,time_macros
+  # 限制 ccache 容量，避免超出 GitHub 仓库 10 GB 缓存总额
+  CCACHE_MAXSIZE: 2G
+  # ccache 4 默认用 ~/.cache/ccache，而 OpenWrt 的规则把缓存写在 $(TOPDIR)/.ccache
+  CCACHE_DIR: ${{ github.workspace }}/upstream/.ccache
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      date: ${{ steps.version.outputs.date }}
+      overlay_commit: ${{ steps.version.outputs.overlay_commit }}
+      overlay_commit_full: ${{ steps.version.outputs.overlay_commit_full }}
+      version_number: ${{ steps.version.outputs.version_number }}
+    steps:
+      - name: Checkout overlay metadata
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Generate build version
+        id: version
+        run: |
+          build_date=$(TZ=Asia/Shanghai date +'%Y%m%d')
+          overlay_commit_full=$(git rev-parse HEAD)
+          overlay_commit=$(git rev-parse --short=8 HEAD)
+          version_number="${build_date}-${overlay_commit}"
+
+          echo "date=$build_date" >> "$GITHUB_OUTPUT"
+          echo "overlay_commit=$overlay_commit" >> "$GITHUB_OUTPUT"
+          echo "overlay_commit_full=$overlay_commit_full" >> "$GITHUB_OUTPUT"
+          echo "version_number=$version_number" >> "$GITHUB_OUTPUT"
+          echo "Build version: PonWrt overlay $version_number (upstream ref ${{ inputs.upstream_ref || 'master' }})"
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: an7581
+            device: nokia_xg-040g-tf-ubi
+            device_model: XG-040G-TF
+            config: pbs05[ponwrt]/configs/an7581.config
+          - target: an7583
+            device: nokia_xg-040g-mf-ubi
+            device_model: XG-040G-MF
+            config: pbs05[ponwrt]/configs/an7583.config
+    steps:
+      - name: Checkout overlay repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Checkout upstream source
+        uses: actions/checkout@v6
+        with:
+          repository: pbs05/ponwrt
+          ref: ${{ inputs.upstream_ref || 'master' }}
+          path: upstream
+          fetch-depth: 0
+
+      - name: Apply overlay
+        run: |
+          set -euo pipefail
+          overlay_dir='pbs05[ponwrt]'
+          echo "upstream/" >> .git/info/exclude
+          mkdir -p upstream/configs upstream/package/utils
+          cp -a "$overlay_dir/configs/." upstream/configs/
+          # 本地包（上游没有）：NPU 状态页、PonWrt 默认值、在线升级 fwupdate
+          rm -rf upstream/package/luci-app-airoha-npu upstream/package/ponwrt-defaults \
+                 upstream/package/utils/fwupdate upstream/package/utils/luci-app-fwupdate
+          cp -a "$overlay_dir/package/luci-app-airoha-npu" "$overlay_dir/package/ponwrt-defaults" upstream/package/
+          cp -a "$overlay_dir/package/utils/fwupdate" "$overlay_dir/package/utils/luci-app-fwupdate" upstream/package/utils/
+          # 内核 hack 补丁（953 fwx nf_conn hook / 954 SFE skb 标记 / 955 SFE hooks）
+          cp -a "$overlay_dir/patches/target/." upstream/target/
+          echo "UPSTREAM_SHA=$(git -C upstream rev-parse HEAD)"
+          echo "UPSTREAM_SUBJECT=$(git -C upstream log -1 --format=%s)"
+          echo "OVERLAY_SHA=$(git rev-parse HEAD)"
+
+      - name: Patch upstream defaults
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+
+          # 1) feeds：pon_userspace 用 naoki66 fork（含 luci-app-onu / luci-app-pon-status）
+          p = pathlib.Path('upstream/feeds.conf.default')
+          s = p.read_text()
+          old = 'src-git pon_userspace https://github.com/pbs05/openwrt-pon-userspace.git'
+          new = 'src-git pon_userspace https://github.com/naoki66/OpenWrt_ONU_CONFIG.git;main'
+          if old in s:
+              p.write_text(s.replace(old, new))
+              print('feeds.conf.default: patched')
+          elif new in s:
+              print('feeds.conf.default: already patched')
+          else:
+              raise SystemExit('feeds.conf.default: pon_userspace line not found')
+
+          # 2) 首启默认 LAN IP 10.1.1.1（与 ponwrt-defaults 99-ponwrt-lanip 一致）
+          p = pathlib.Path('upstream/package/base-files/files/bin/config_generate')
+          s = p.read_text()
+          old = 'lan) ipad=${ipaddr:-"192.168.1.1"} ;;'
+          new = 'lan) ipad=${ipaddr:-"10.1.1.1"} ;;'
+          if old in s:
+              p.write_text(s.replace(old, new))
+              print('config_generate: patched')
+          elif new in s:
+              print('config_generate: already patched')
+          else:
+              raise SystemExit('config_generate: lan ipad line not found')
+
+          # 3) 静默构建失败时自动 -j1 V=s 重跑，打印真实错误
+          p = pathlib.Path('upstream/include/verbose.mk')
+          s = p.read_text()
+          old = "SUBMAKE=cmd() { $(SILENT) $(MAKE) -s \"$$@\" < /dev/null || { echo \"make $$*: build failed. Please re-run make with -j1 V=s or V=sc for a higher verbosity level to see what's going on\"; false; } } 8>&1 9>&2; cmd"
+          new = "SUBMAKE=cmd() { $(SILENT) $(MAKE) -s \"$$@\" < /dev/null || { echo \"make $$*: build failed. Re-running with -j1 V=s to show the real error\"; $(MAKE) -s -j1 V=s \"$$@\" < /dev/null; false; } } 8>&1 9>&2; cmd"
+          if old in s:
+              p.write_text(s.replace(old, new))
+              print('verbose.mk: patched')
+          elif new in s:
+              print('verbose.mk: already patched')
+          else:
+              print('verbose.mk: WARNING pattern not found, skipped')
+
+          # 4) airoha 内核 config 声明 CONFIG_SHORTCUT_FE=y（955 补丁新增了带 prompt 的 bool，
+          #    不声明会让 syncconfig 交互提问、非交互 CI 失败）
+          for sub in ('an7581', 'an7583'):
+              p = pathlib.Path(f'upstream/target/linux/airoha/{sub}/config-6.18')
+              lines = p.read_text().splitlines()
+              if 'CONFIG_SHORTCUT_FE=y' in lines:
+                  print(f'{sub} config-6.18: already has CONFIG_SHORTCUT_FE=y')
+                  continue
+              out = [l for l in lines if not l.startswith(('CONFIG_SHORTCUT_FE=', '# CONFIG_SHORTCUT_FE is not set'))]
+              out.append('CONFIG_SHORTCUT_FE=y')
+              p.write_text('\n'.join(out) + '\n')
+              print(f'{sub} config-6.18: patched')
+          PY
+          grep -n 'pon_userspace' upstream/feeds.conf.default
+          grep -n 'lan) ipad' upstream/package/base-files/files/bin/config_generate
+          grep -n 'SHORTCUT_FE' upstream/target/linux/airoha/an7581/config-6.18 upstream/target/linux/airoha/an7583/config-6.18
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache \
+            /usr/share/swift /usr/local/share/boost /usr/lib/jvm /usr/local/lib/node_modules \
+            /opt/microsoft /usr/share/miniconda /usr/local/graalvm /usr/local/.ghcup
+          sudo apt-get clean
+          sudo swapoff -a || true
+          df -h /
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk \
+            gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip \
+            p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
+            texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Cache downloads and ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            upstream/dl
+            upstream/.ccache
+          key: ponwrt-${{ matrix.device }}-${{ needs.prepare.outputs.version_number }}-${{ github.run_id }}
+          restore-keys: |
+            ponwrt-${{ matrix.device }}-${{ needs.prepare.outputs.version_number }}-
+            ponwrt-${{ matrix.device }}-
+
+      - name: ccache stats (restored)
+        working-directory: upstream
+        run: |
+          echo "===== ccache 统计（缓存恢复后）====="
+          ccache -s || true
+
+      - name: Update and install feeds
+        working-directory: upstream
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Patch ddns-scripts (sync LuCI registered IP after update)
+        working-directory: upstream
+        run: |
+          git -C feeds/packages apply "$GITHUB_WORKSPACE/pbs05[ponwrt]/patches/ddns-scripts/0001-dynamic_dns_updater-sync-ipfile.patch"
+          grep -n 'sync registered IP' feeds/packages/net/ddns-scripts/files/usr/lib/ddns/dynamic_dns_updater.sh
+
+      - name: Load repository signing key
+        working-directory: upstream
+        env:
+          PONWRT_APK_PRIVATE_KEY: ${{ secrets.PONWRT_APK_PRIVATE_KEY }}
+        run: |
+          if [ -n "$PONWRT_APK_PRIVATE_KEY" ]; then
+            umask 077
+            printf '%s\n' "$PONWRT_APK_PRIVATE_KEY" > private-key.pem
+            openssl ec -in private-key.pem -pubout -out public-key.pem
+          fi
+
+      - name: Set firmware version
+        working-directory: upstream
+        env:
+          BUILD_VERSION: ${{ needs.prepare.outputs.version_number }}
+        run: |
+          set -euo pipefail
+          # fwupdate 用 revision（r<提交数>-<hash>）判断新旧；浅克隆/缺基提交时 getver.sh 会给出
+          # r0-xxx，这里回退到「全历史提交数-短 hash」，保证单调递增且符合 fwupdate 的格式
+          REV="$(bash scripts/getver.sh 2>/dev/null || true)"
+          if ! printf '%s\n' "$REV" | grep -qE '^r[1-9][0-9]*(\+[0-9]+)?-[0-9a-f]+$'; then
+            REV="r$(git rev-list --count HEAD)-$(git rev-parse --short=10 HEAD)"
+          fi
+          if ! printf '%s\n' "$REV" | grep -qE '^r[1-9][0-9]*(\+[0-9]+)?-[0-9a-f]+$'; then
+            echo "::error::无法得到合法的 revision: $REV"; exit 1
+          fi
+          echo "REV=$REV" >> "$GITHUB_ENV"
+          printf '\n# CI: 固件版本号取自 overlay 日期与提交\nVERSION_NUMBER:=%s\nVERSION_CODE:=%s\n' \
+            "$BUILD_VERSION" "$BUILD_VERSION" >> include/version.mk
+          # scripts/getver.sh 优先读仓库根的 version 文件（try_version），写它才能真正把
+          # DISTRIB_REVISION 定成 fwupdate 认识的 rN-hash（只改 version.mk 的 REVISION 不生效）
+          printf '%s\n' "$REV" > version
+          echo "version file: $(cat version)"
+          tail -n 4 include/version.mk
+
+      - name: Configure ${{ matrix.target }}
+        working-directory: upstream
+        env:
+          CFG_TARGET: ${{ matrix.target }}
+          DEVICE: ${{ matrix.device }}
+          RELEASE_CONFIG: ${{ github.workspace }}/pbs05[ponwrt]/configs/release.config
+        run: |
+          set -uo pipefail
+          ./scripts/kconfig.pl + "configs/${CFG_TARGET}.config" "$RELEASE_CONFIG" > .config
+          if ! make defconfig; then
+            echo "::error::make defconfig 失败"
+            exit 1
+          fi
+          echo "===== ccache 配置 ====="
+          grep -E '^CONFIG_(DEVEL|CCACHE)' .config || true
+          if ! grep -q '^CONFIG_CCACHE=y' .config; then
+            echo "::error::CONFIG_CCACHE 未生效，ccache 不会写入缓存"
+            exit 1
+          fi
+          echo "===== 配置硬校验（release.config 里每个 CONFIG_PACKAGE_*=y）====="
+          miss=0
+          for sym in $(grep -oE '^CONFIG_PACKAGE_[A-Za-z0-9_.+-]+=y' "$RELEASE_CONFIG" | cut -d= -f1 | sort -u); do
+            if grep -q "^${sym}=y$" .config; then
+              echo "OK   ${sym#CONFIG_PACKAGE_}"
+            else
+              echo "::error::配置未生效: ${sym#CONFIG_PACKAGE_}"
+              miss=1
+            fi
+          done
+          if grep -q "^CONFIG_TARGET_DEVICE_airoha_${CFG_TARGET}_DEVICE_${DEVICE}=y" .config; then
+            echo "OK   device ${DEVICE}"
+          else
+            echo "::error::目标设备 ${DEVICE} 未选中"
+            miss=1
+          fi
+          echo "===== 固件配置 ====="
+          grep -E '^(CONFIG_TARGET_airoha|CONFIG_VERSION_NUMBER|CONFIG_LUCI_LANG|CONFIG_CCACHE)' .config || true
+          exit $miss
+
+      - name: Download sources
+        working-directory: upstream
+        run: |
+          make download -j"$(nproc)" || make download -j8
+          # 只清理 dl/ 顶层的 0/小文件（tarball 都在顶层）；不能递归：dl/go-mod-cache 里
+          # 有很多 <1KB 的 Go 源码/模块文件，删了会让 ddns-go 等编译报 undefined: base64Encode 等
+          find dl -maxdepth 1 -type f -size -1024c -exec rm -f {} \;
+
+      - name: Build firmware
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -o pipefail
+          rc=0
+          make -j"$(nproc)" 2>&1 | tee build.log || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "===== 构建失败 (rc=$rc)，定位失败包 ====="
+            grep -E "ERROR: package/.* failed to build" build.log | tail -5 || true
+            failpkg=$(grep -oE "ERROR: package/[^ ]+ failed to build" build.log | tail -1 | sed -E 's#ERROR: (.*) failed to build#\1#')
+            if [ -n "$failpkg" ]; then
+              echo "===== 单包详细日志: $failpkg ====="
+              make "$failpkg/compile" V=s -j1 2>&1 | tail -150 || true
+            fi
+            echo "===== 磁盘使用 ====="; df -h / || true
+            for f in $(find logs -type f -name "*.txt" 2>/dev/null | tail -5); do
+              echo "--- $f"; tail -60 "$f"
+            done
+            exit "$rc"
+          fi
+          echo "===== ccache 统计 ====="
+          CCACHE_DIR="$PWD/.ccache" ccache -s || true
+
+      - name: ccache stats (build finished)
+        working-directory: upstream
+        if: always()
+        run: |
+          echo "===== ccache 统计（构建结束）====="
+          ccache -s || true
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ponwrt-${{ matrix.device }}-buildlogs
+          path: |
+            upstream/build.log
+            upstream/logs
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Collect images
+        working-directory: upstream
+        env:
+          DEVICE: ${{ matrix.device }}
+          CFG_TARGET: ${{ matrix.target }}
+          VERSION_NUMBER: ${{ needs.prepare.outputs.version_number }}
+          OVERLAY_COMMIT: ${{ needs.prepare.outputs.overlay_commit_full }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref || 'master' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC="bin/targets/${TARGET}/${CFG_TARGET}"
+          ls -lh "$SRC"
+          mkdir -p release
+          src=$(ls -1 "$SRC"/*"${DEVICE}"-squashfs-sysupgrade.itb | head -n 1)
+          test -n "$src"
+          # fwupdate 只认 ponwrt-<device>-<revision>-squashfs-sysupgrade.itb（device 取自 board_name 下划线化）
+          dev="${DEVICE//-/_}"
+          out="release/ponwrt-${dev}-${REV}-squashfs-sysupgrade.itb"
+          cp -v "$src" "$out"
+          cp -v "$SRC"/*"${DEVICE}"*.manifest release/ 2>/dev/null || true
+          {
+            echo "version=${VERSION_NUMBER}"
+            echo "config_file=${{ matrix.config }}"
+            echo "device=${DEVICE}"
+            echo "overlay_commit=${OVERLAY_COMMIT}"
+            echo "upstream=pbs05/ponwrt@${UPSTREAM_REF}/$(git rev-parse --short=10 HEAD)"
+            echo "revision=${REV}"
+            echo "image=$(basename "$out")"
+            echo "built_at=$(date -u +%FT%TZ)"
+          } > "release/build-info-${DEVICE}.txt"
+          files=()
+          for f in release/*.itb; do [ -f "$f" ] && files+=("$(basename "$f")"); done
+          ( cd release && sha256sum "${files[@]}" > sha256sums && cat sha256sums )
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ponwrt-${{ matrix.device }}-firmware
+          path: |
+            upstream/release/*
+            upstream/build.log
+          if-no-files-found: error
+          retention-days: 15
+
+  release:
+    needs: [prepare, build]
+    if: ${{ inputs.release_type != 'none' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout overlay
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v6
+        with:
+          pattern: ponwrt-*-firmware
+          path: dist
+
+      - name: Collect release assets
+        id: assets
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          revision=''
+          while IFS= read -r info; do
+            dev="$(awk -F= '$1=="device"{print $2}' "$info")"
+            rev="$(awk -F= '$1=="revision"{print $2}' "$info")"
+            img="$(awk -F= '$1=="image"{print $2}' "$info")"
+            [[ $dev == nokia_xg-040g-tf-ubi || $dev == nokia_xg-040g-mf-ubi ]] || { echo "unexpected device: $dev" >&2; exit 1; }
+            [[ $rev =~ ^r[0-9]+(\+[0-9]+)?-[0-9a-f]+$ ]] || { echo "bad revision: $rev" >&2; exit 1; }
+            [[ -z $revision || $revision == "$rev" ]] || { echo '::error::Revision mismatch'; exit 1; }
+            revision=$rev
+            src="$(find dist -type f -name "$img" -size +0c -print -quit)"
+            [[ -n $src ]] || { echo "missing sysupgrade image for $dev" >&2; exit 1; }
+            cp -v "$src" "release-assets/$img"
+          done < <(find dist -type f -name 'build-info-*.txt' | sort)
+          count=$(find release-assets -type f -name 'ponwrt-*-squashfs-sysupgrade.itb' | wc -l)
+          if [[ $count -ne 2 ]]; then
+            echo '::error::Both devices required for release' >&2
+            exit 1
+          fi
+          sha256sum release-assets/*.itb
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          ls -la release-assets
+
+      - name: Build release body
+        id: release_body
+        env:
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+          OVERLAY_COMMIT: ${{ needs.prepare.outputs.overlay_commit }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref || 'master' }}
+        run: |
+          {
+            printf '%s\n' "$RELEASE_NOTES"
+            echo ""
+            echo "---"
+            echo ""
+            echo "- 源码：pbs05/ponwrt @${UPSTREAM_REF}（构建时拉取最新）"
+            echo "- 叠加层：${GITHUB_REPOSITORY} @${OVERLAY_COMMIT}"
+            echo "- 设备：XG-040G-TF（nokia_xg-040g-tf-ubi）、XG-040G-MF（nokia_xg-040g-mf-ubi）"
+            echo "- 软件调整：HomeProxy / sing-box / SmartDNS / ddns-scripts；WireGuard / UPnP / SQM / fwupdate；移除 OpenClash / AdGuard Home / ddns-go"
+          } > /tmp/release_body.md
+          {
+            echo "body<<EOF"
+            cat /tmp/release_body.md
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify release tag
+        env:
+          RELEASE_TAG: ${{ format('{0}-{1}', needs.prepare.outputs.date, needs.prepare.outputs.overlay_commit) }}
+          BUILD_COMMIT: ${{ needs.prepare.outputs.overlay_commit_full }}
+        run: |
+          set -euo pipefail
+          expected=$(git rev-parse --verify "${BUILD_COMMIT}^{commit}")
+          tag_ref="refs/tags/${RELEASE_TAG}"
+          refs=$(git ls-remote --tags origin "$tag_ref" "$tag_ref^{}")
+          tag_object=$(awk -v ref="$tag_ref" '$2 == ref { print $1 }' <<< "$refs")
+          tag_commit=$(awk -v ref="$tag_ref^{}" '$2 == ref { print $1 }' <<< "$refs")
+          if [ -z "$tag_object" ]; then
+            echo "Release tag ${RELEASE_TAG} does not exist; it will be created at ${expected}."
+            exit 0
+          fi
+          tag_commit="${tag_commit:-$tag_object}"
+          if [ "$tag_commit" != "$expected" ]; then
+            echo "Release tag ${RELEASE_TAG} points to ${tag_commit}, not build commit ${expected}." >&2
+            exit 1
+          fi
+          echo "Release tag ${RELEASE_TAG} already points to build commit ${expected}."
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ format('{0}-{1}', needs.prepare.outputs.date, needs.prepare.outputs.overlay_commit) }}
+          target_commitish: ${{ needs.prepare.outputs.overlay_commit_full }}
+          name: ${{ format('{0} - PonWrt Airoha AN7581/AN7583 Build ({1})', needs.prepare.outputs.date, needs.prepare.outputs.overlay_commit) }}
+          body: ${{ steps.release_body.outputs.body }}
+          draft: false
+          prerelease: ${{ inputs.release_type == 'prerelease' }}
+          files: |
+            release-assets/*.itb
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
