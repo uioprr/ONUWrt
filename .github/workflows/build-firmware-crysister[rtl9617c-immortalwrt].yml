@@ -274,14 +274,17 @@ jobs:
               echo "OK   ${sym} 未启用"
             fi
           done
-          if grep -q "^CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_${DEVICE}=y" .config; then
-            echo "OK   device ${DEVICE}"
-          else
-            echo "::error::目标设备 ${DEVICE} 未选中"
-            miss=1
-          fi
+          for sym in CONFIG_TARGET_MULTI_PROFILE=y CONFIG_TARGET_PER_DEVICE_ROOTFS=y \
+                     "CONFIG_TARGET_DEVICE_${TARGET}_${SUBTARGET}_DEVICE_${DEVICE}=y"; do
+            if grep -qx "$sym" .config; then
+              echo "OK   $sym"
+            else
+              echo "::error::未生效: $sym"
+              miss=1
+            fi
+          done
           echo "===== 固件配置 ====="
-          grep -E '^(CONFIG_TARGET_taurus|CONFIG_VERSION_NUMBER|CONFIG_LUCI_LANG|CONFIG_CCACHE)' .config || true
+          grep -E '^(CONFIG_TARGET_taurus|CONFIG_TARGET_DEVICE|CONFIG_TARGET_MULTI_PROFILE|CONFIG_TARGET_PER_DEVICE_ROOTFS|CONFIG_VERSION_NUMBER|CONFIG_LUCI_LANG|CONFIG_CCACHE)' .config || true
           exit $miss
 
       - name: Download sources
