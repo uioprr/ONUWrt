@@ -71,36 +71,36 @@ jobs:
             config_seed: 040-tf.config
             profile: nokia_xg-040g-tf-ubi
     steps:
+      - name: Checkout overlay repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
       - name: Checkout upstream source
         uses: actions/checkout@v6
         with:
           repository: naoki66/ImmortalWrt-for-Gemtek-brightspeed
           ref: ${{ inputs.upstream_ref || 'master' }}
+          path: upstream
           fetch-depth: 0
-
-      - name: Checkout fork overlay
-        uses: actions/checkout@v6
-        with:
-          path: overlay-src
-          ref: ${{ github.sha }}
-          fetch-depth: 1
 
       - name: Apply overlay
         run: |
-          overlay_dir='overlay-src/naoki66[ImmortalWrt-for-Gemtek-brightspeed]'
-          echo "overlay-src/" >> .git/info/exclude
-          mkdir -p target/linux/airoha/patches-6.18
+          overlay_dir='naoki66[ImmortalWrt-for-Gemtek-brightspeed]'
+          echo "upstream/" >> .git/info/exclude
+          mkdir -p upstream/target/linux/airoha/patches-6.18
           cp -v "$overlay_dir"/patches/target/linux/airoha/patches-6.18/9999-47-*.patch \
-            target/linux/airoha/patches-6.18/
+            upstream/target/linux/airoha/patches-6.18/
           # 2026-12-30：上游 patches/feeds 里 argon/luci/rtp2httpd 的补丁对未 pin 的
           # feed HEAD 已失效，用本地重基后的版本覆盖；feed 补丁脚本换成容忍陈旧补丁的版本
-          cp -a "$overlay_dir/patches/feeds/." patches/feeds/
-          cp -v "$overlay_dir/scripts/apply-feed-patches.sh" scripts/apply-feed-patches.sh
-          echo "UPSTREAM_SHA=$(git rev-parse HEAD)"
-          echo "UPSTREAM_SUBJECT=$(git log -1 --format=%s)"
-          echo "OVERLAY_SHA=$(git -C overlay-src rev-parse HEAD)"
+          cp -a "$overlay_dir/patches/feeds/." upstream/patches/feeds/
+          cp -v "$overlay_dir/scripts/apply-feed-patches.sh" upstream/scripts/apply-feed-patches.sh
+          echo "UPSTREAM_SHA=$(git -C upstream rev-parse HEAD)"
+          echo "UPSTREAM_SUBJECT=$(git -C upstream log -1 --format=%s)"
+          echo "OVERLAY_SHA=$(git rev-parse HEAD)"
 
       - name: Restore Build/gzip image command removed upstream
+        working-directory: upstream
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -125,18 +125,22 @@ jobs:
           sudo apt install -y build-essential clang llvm libclang-dev libbpf-dev cmake pkg-config curl xz-utils zstd gcc g++ binutils bzip2 gawk gettext git libncurses-dev libssl-dev python3 python3-setuptools rsync unzip wget xsltproc zlib1g-dev file which perl sed make patch
 
       - name: Install feeds
+        working-directory: upstream
         run: |
           ./scripts/feeds update -a
           ./scripts/feeds install -a
           bash scripts/fix-stale-golang-host.sh
 
       - name: Select feed providers
+        working-directory: upstream
         run: FEED_PATCHES_STRICT=1 bash scripts/select-feed-providers.sh
 
       - name: Apply feed patches
+        working-directory: upstream
         run: FEED_PATCHES_STRICT=1 bash scripts/apply-feed-patches.sh
 
       - name: Allow online cargo fetch for onu_config Rust packages
+        working-directory: upstream
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -162,6 +166,7 @@ jobs:
           PY
 
       - name: Move WireGuard menu entry into VPN menu
+        working-directory: upstream
         run: |
           menu=feeds/luci/protocols/luci-proto-wireguard/root/usr/share/luci/menu.d/luci-proto-wireguard.json
           test -f "$menu"
@@ -170,13 +175,14 @@ jobs:
           echo "WireGuard LuCI menu entry moved to admin/vpn/wireguard"
 
       - name: Configure
+        working-directory: upstream
         env:
           CONFIG_SEED: ${{ matrix.config_seed }}
           DEVICE_MODEL: ${{ matrix.device_model }}
           DEVICE_PROFILE: ${{ matrix.profile }}
           BUILD_DATE: ${{ needs.prepare.outputs.date }}
           REPO_COMMIT: ${{ needs.prepare.outputs.fork_commit }}
-          OVERLAY_DIR: "overlay-src/naoki66[ImmortalWrt-for-Gemtek-brightspeed]"
+          OVERLAY_DIR: "${{ github.workspace }}/naoki66[ImmortalWrt-for-Gemtek-brightspeed]"
         run: |
           bash scripts/prepare-firmware-config.sh "$CONFIG_SEED" .config
           python3 "$OVERLAY_DIR/scripts/apply_config_tweaks.py" \
@@ -208,10 +214,12 @@ jobs:
       # script only fails when the feed is missing or still the old source-build
       # layout; it exits 0 when honk is not selected.
       - name: Verify honk feed
+        working-directory: upstream
         shell: bash
         run: bash scripts/prepare-honk-core.sh .config
 
       - name: Verify libffi build dependency
+        working-directory: upstream
         run: |
           test -f package/libs/libffi/Makefile
           awk '
@@ -229,16 +237,19 @@ jobs:
           ' tmp/.packageinfo
 
       - name: Download sources
+        working-directory: upstream
         shell: bash
         run: |
           make download -j$(nproc) BUILD_LOG=1 2>&1 | tee download.log
 
       - name: Build Firmware
+        working-directory: upstream
         shell: bash
         run: |
           make -j2 world BUILD_LOG=1 2>&1 | tee build.log
 
       - name: Verbose retry on build failure
+        working-directory: upstream
         if: failure()
         shell: bash
         run: |
@@ -263,9 +274,10 @@ jobs:
           fi
 
       - name: Verify 10G PCS patch and device isolation
+        working-directory: upstream
         env:
           DEVICE_PROFILE: ${{ matrix.profile }}
-          OVERLAY_DIR: "overlay-src/naoki66[ImmortalWrt-for-Gemtek-brightspeed]"
+          OVERLAY_DIR: "${{ github.workspace }}/naoki66[ImmortalWrt-for-Gemtek-brightspeed]"
         run: |
           pcs_dir=$(find build_dir -type d -path '*/drivers/net/pcs/airoha' -print -quit)
           test -n "$pcs_dir"
@@ -293,6 +305,7 @@ jobs:
           echo "Firmware artifact verified: $image"
 
       - name: Check build status
+        working-directory: upstream
         if: always()
         run: |
           if [ -f build.log ]; then
@@ -317,16 +330,16 @@ jobs:
         with:
           name: gemtek-${{ matrix.device }}-firmware
           path: |
-            download.log
-            build.log
-            build-verbose.log
-            logs/
-            bin/targets/airoha/an7581/*.itb
-            bin/targets/airoha/an7581/*manifest
-            bin/targets/airoha/an7581/config.buildinfo
-            bin/targets/airoha/an7581/feeds.buildinfo
-            bin/targets/airoha/an7581/version.buildinfo
-            bin/targets/airoha/an7581/sha256sums
+            upstream/download.log
+            upstream/build.log
+            upstream/build-verbose.log
+            upstream/logs/
+            upstream/bin/targets/airoha/an7581/*.itb
+            upstream/bin/targets/airoha/an7581/*manifest
+            upstream/bin/targets/airoha/an7581/config.buildinfo
+            upstream/bin/targets/airoha/an7581/feeds.buildinfo
+            upstream/bin/targets/airoha/an7581/version.buildinfo
+            upstream/bin/targets/airoha/an7581/sha256sums
           retention-days: 30
         if: always()
 
